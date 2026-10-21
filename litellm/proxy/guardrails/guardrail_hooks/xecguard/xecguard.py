@@ -81,50 +81,9 @@ if TYPE_CHECKING:
     )
     from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.types.mcp import MCPPostCallResponseObject
     from litellm.types.proxy.guardrails.guardrail_hooks.base import (
         GuardrailConfigModel,
     )
-
-
-def _poc_safe(obj: object, depth: int = 0) -> object:
-    """Reduce an arbitrary value to JSON-safe primitives for the PoC field dump."""
-    if depth > 6:
-        return f"<max-depth {type(obj).__name__}>"
-    if obj is None or isinstance(obj, (bool, int, float)):
-        return obj
-    if isinstance(obj, str):
-        return obj if len(obj) <= 4000 else obj[:4000] + f"...<+{len(obj) - 4000} chars>"
-    if hasattr(obj, "model_dump"):
-        try:
-            dumped = obj.model_dump()  # pyright: ignore[reportAttributeAccessIssue]  # duck-typed pydantic BaseModel
-            return _poc_safe(dumped, depth + 1)
-        except Exception:
-            return str(obj)[:4000]
-    if isinstance(obj, Mapping):
-        return {str(k): _poc_safe(v, depth + 1) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple, set)):
-        return [_poc_safe(v, depth + 1) for v in obj]
-    return str(obj)[:4000]
-
-
-def _poc_dump(hook: str, guardrail_name: str | None, **fields: object) -> None:
-    """PoC-only field capture, gated by env XECGUARD_POC_LOG. Never raises."""
-    path: Final = os.environ.get("XECGUARD_POC_LOG")
-    if not path:
-        return
-    try:
-        record: Final = {
-            "ts": datetime.now().isoformat(timespec="milliseconds"),
-            "hook": hook,
-            "guardrail": guardrail_name,
-            **{k: _poc_safe(v) for k, v in fields.items()},
-        }
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
-    except Exception as exc:
-        verbose_proxy_logger.debug("XecGuard PoC dump failed (ignored): %s", exc)
 
 
 def _split_list_param(value: str | Sequence[str] | None) -> tuple[str, ...]:
@@ -690,21 +649,6 @@ class XecGuardGuardrail(CustomGuardrail):
             GuardrailEventHooks.post_mcp_call,
         ]
 
-    async def async_post_mcp_tool_call_hook(
-        self, kwargs: dict, response_obj: "MCPPostCallResponseObject", start_time: object, end_time: object
-    ) -> "MCPPostCallResponseObject | None":
-        _poc_dump(
-            "async_post_mcp_tool_call_hook",
-            self.guardrail_name,
-            kwargs_keys=sorted(str(k) for k in kwargs),
-            mcp_tool_call_metadata=kwargs.get("mcp_tool_call_metadata"),
-            standard_logging_mcp=(kwargs.get("standard_logging_object") or {}).get("mcp_tool_call_metadata")
-            if isinstance(kwargs.get("standard_logging_object"), dict)
-            else None,
-            response_obj=response_obj,
-        )
-        return None
-
     @staticmethod
     def _calling_key_identity(
         request_data: Mapping[str, Any] | None,
@@ -813,14 +757,6 @@ class XecGuardGuardrail(CustomGuardrail):
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> GenericGuardrailAPIInputs:
-        _poc_dump(
-            "apply_guardrail",
-            self.guardrail_name,
-            input_type=input_type,
-            inputs=inputs,
-            request_data_keys=sorted(str(k) for k in request_data),
-            request_data=request_data,
-        )
         # Guardrail-side key targeting (allowlist / blocklist by key alias):
         # skip scanning entirely for keys this guardrail does not cover.
         # should_run_guardrail already gates the proxy's own dispatch paths; this
