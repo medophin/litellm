@@ -317,6 +317,22 @@ class TestSpendLogUpdate:
 
         prisma.db.execute_raw.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored", ["null", "[]", '"text"'])
+    async def test_a_row_whose_metadata_is_not_an_object_is_left_alone_and_not_asked_for_again(self, stored):
+        prisma = self._prisma({})
+        prisma.db.query_raw = AsyncMock(return_value=[{"request_id": "rid-1", "metadata": stored}])
+
+        with patch("litellm.proxy.proxy_server.prisma_client", prisma):
+            assert await xecguard_module._update_spend_log("g", "t1", "rid-1", {POLICY: REAL}) is True
+
+        prisma.db.execute_raw.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_nothing_is_written_when_the_proxy_has_no_database(self):
+        with patch("litellm.proxy.proxy_server.prisma_client", None):
+            assert await xecguard_module._update_spend_log("g", "t1", "rid-1", {POLICY: REAL}) is True
+
 
 class TestPollBackoff:
     @pytest.mark.asyncio

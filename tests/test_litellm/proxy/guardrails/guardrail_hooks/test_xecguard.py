@@ -1808,28 +1808,20 @@ class TestXecGuardLoggingHook:
     async def test_async_logging_hook_swallows_arbitrary_exception(
         self, xecguard_guardrail, mock_request_data
     ):
-        """The hook must never raise. Here we force an unexpected error
-        by making ``_build_full_history`` blow up; the outer try/except
-        must absorb it and still return (kwargs, result).
-        """
+        result_obj = _build_model_response("x")
+
         with patch.object(
-            xecguard_guardrail.async_handler,
-            "post",
-            return_value=_make_response({"decision": "SAFE"}),
+            xecguard_guardrail, "_logged_call_scans", side_effect=RuntimeError("boom")
         ):
-            with patch.object(
-                xecguard_guardrail,
-                "_build_full_history",
-                side_effect=RuntimeError("boom"),
-            ):
-                result_obj = _build_model_response("x")
-                out_kwargs, out_result = await xecguard_guardrail.async_logging_hook(
-                    kwargs=mock_request_data,
-                    result=result_obj,
-                    call_type="acompletion",
-                )
-                assert out_kwargs is mock_request_data
-                assert out_result is result_obj
+            out_kwargs, out_result = await xecguard_guardrail.async_logging_hook(
+                kwargs=mock_request_data,
+                result=result_obj,
+                call_type="acompletion",
+            )
+
+        assert out_kwargs is mock_request_data
+        assert out_result is result_obj
+        assert "standard_logging_object" not in mock_request_data
 
 
 class TestXecGuardLoggingOnlyScansOncePerLoggedCall:
