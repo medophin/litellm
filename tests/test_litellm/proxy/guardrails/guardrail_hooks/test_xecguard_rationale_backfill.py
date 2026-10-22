@@ -567,6 +567,19 @@ class TestXecGuardBackfillsAPlaceholderRationale:
         prisma.db.execute_raw.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("trace_id", [None, "", 7])
+    async def test_a_scan_without_a_usable_trace_id_is_not_polled(self, trace_id):
+        guardrail = _guardrail()
+        guardrail.async_handler = MagicMock(get=AsyncMock())
+        scan = _pending_scan()
+        scan["trace_id"] = trace_id
+
+        guardrail._record_block(_request_data(), scan, GuardrailEventHooks.pre_call)
+
+        assert not xecguard_module._backfill_tasks
+        guardrail.async_handler.get.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_nothing_is_polled_when_turned_off(self):
         guardrail = _guardrail(rationale_poll_seconds=0)
         guardrail.async_handler = MagicMock(get=AsyncMock())

@@ -3361,6 +3361,21 @@ class TestXecGuardScanMetaVirtualkeyObject:
         gr = _extension_guardrail(send_meta=True, meta_identity_format="objekt")
         assert gr.meta_identity_format == "string"
 
+    @pytest.mark.parametrize("typo", ["objekt", "OBJEKT ", "json"])
+    def test_an_unknown_value_is_warned_about_with_the_value_that_was_given(self, typo):
+        with patch.object(xecguard_module.verbose_proxy_logger, "warning") as warning:
+            _extension_guardrail(send_meta=True, meta_identity_format=typo)
+
+        warning.assert_called_once()
+        assert warning.call_args.args[1] == typo.strip().lower()
+
+    @pytest.mark.parametrize("valid", [None, "", "string", "object", " Object "])
+    def test_a_valid_or_missing_value_gives_no_warning(self, valid):
+        with patch.object(xecguard_module.verbose_proxy_logger, "warning") as warning:
+            _extension_guardrail(send_meta=True, meta_identity_format=valid)
+
+        warning.assert_not_called()
+
     def test_config_model_offers_both_shapes_to_the_ui(self):
         assert XecGuardConfigModel().meta_identity_format is None
         assert (
@@ -6136,3 +6151,93 @@ class TestXecGuardLoggingOnlyNamesWhichSideItScanned:
 
         entry = request_data["metadata"]["standard_logging_guardrail_information"][0]
         assert "detection_method" not in entry
+
+
+@pytest.mark.usefixtures("_clean_env")
+class TestXecGuardRouteWithOneCallType:
+    @pytest.mark.asyncio
+    async def test_a_blocked_anthropic_stream_ends_with_an_anthropic_block_not_a_chat_chunk(self):
+        gr = _stream_guardrail(stream_chunk=4, stream_context=1)
+        with patch.object(gr, "_call_scan", new=AsyncMock(return_value=UNSAFE_SCAN)):
+            out = await _drain(
+                gr.async_post_call_streaming_iterator_hook(
+                    user_api_key_dict=_route_user("/v1/messages"),
+                    response=_byte_stream(_anthropic_message_stream(["ab", "cd", "ef"])),
+                    request_data=dict(ANTHROPIC_BODY),
+                )
+            )
+        assert all(isinstance(c, bytes) for c in out)
+        tail = _block_text(out)
+        assert "message_stop" in tail
+        assert "trace-r" in tail and "PolicyX" in tail
+
+
+class TestXecGuardSettingFloors:
+    @pytest.mark.parametrize("configured, kept", [(1, 1), (0, 1), (-5, 1), (7, 7)])
+    def test_stream_chunk_is_at_least_one_byte(self, configured, kept):
+        assert XecGuardGuardrail(api_key="xgs_test", stream_chunk=configured).stream_chunk == kept
+
+    @pytest.mark.parametrize("configured, kept", [(0, 0), (-3, 0), (9, 9)])
+    def test_stream_context_is_never_negative(self, configured, kept):
+        assert XecGuardGuardrail(api_key="xgs_test", stream_context=configured).stream_context == kept
+
+    @pytest.mark.asyncio
+    async def test_a_one_byte_chunk_setting_scans_a_one_byte_reply(self):
+        gr = _stream_guardrail(stream_chunk=1, stream_context=0)
+        scan = AsyncMock(return_value={"decision": "SAFE"})
+        with patch.object(gr, "_call_scan", new=scan):
+            await _drain(
+                gr.async_post_call_streaming_iterator_hook(
+                    user_api_key_dict=_route_user("/v1/responses"),
+                    response=_responses_stream(["a"]),
+                    request_data=dict(RESPONSES_BODY),
+                )
+            )
+        assert [c.kwargs["messages"][-1]["content"] for c in scan.call_args_list] == ["a"]
+
+
+class TestXecGuardUnreachableScanNamesTheGuardrail:
+    @pytest.mark.asyncio
+    async def test_the_block_names_the_guardrail_that_could_not_reach_xecguard(self, mock_request_data):
+        gr = _extension_guardrail(guardrail_name="named-gr")
+        with patch.object(gr.async_handler, "post", side_effect=httpx.ConnectError("down")):
+            with pytest.raises(HTTPException) as exc_info:
+                await gr.apply_guardrail({"texts": ["hi"]}, mock_request_data, "request")
+        assert exc_info.value.detail["guardrail_name"] == "named-gr"
+
+    @pytest.mark.asyncio
+    async def test_an_unnamed_guardrail_is_called_xecguard(self, mock_request_data):
+        gr = _extension_guardrail(guardrail_name=None)
+        with patch.object(gr.async_handler, "post", side_effect=httpx.ConnectError("down")):
+            with pytest.raises(HTTPException) as exc_info:
+                await gr.apply_guardrail({"texts": ["hi"]}, mock_request_data, "request")
+        assert exc_info.value.detail["guardrail_name"] == "xecguard"
+
+
+class TestXecGuardBlockMessageFromViolations:
+    def test_policy_names_are_listed_once_and_skip_empty_or_non_string_names(self):
+        result = {
+            "trace_id": "t",
+            "xecguard_result": [
+                {"violated_policy_name": "A", "rationale": "r"},
+                {"violated_policy_name": "A"},
+                {"violated_policy_name": ""},
+                {"violated_policy_name": 7},
+                {"violated_policy_name": "B"},
+            ],
+        }
+        assert XecGuardGuardrail._violated_policy_names(result) == ("A", "B")
+
+    def test_the_message_uses_the_first_usable_rationale(self):
+        result = {
+            "trace_id": "t",
+            "xecguard_result": [
+                {"violated_policy_name": "A", "rationale": ""},
+                {"violated_policy_name": "B", "rationale": 5},
+                {"violated_policy_name": "C", "rationale": "the real one"},
+                {"violated_policy_name": "D", "rationale": "a later one"},
+            ],
+        }
+        message = XecGuardGuardrail._format_scan_block_message(result)
+        assert message.endswith("rationale=the real one")
+
