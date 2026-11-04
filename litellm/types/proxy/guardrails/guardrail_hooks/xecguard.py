@@ -14,6 +14,7 @@ XECGUARD_DEFAULT_POLICY_OPTIONS: Final = [
     "Default_Policy_ContextGroundingValidation",
     "Default_Policy_OpenClaw_Detection",
     "Default_Policy_ToolUseGuard",
+    "Default_Policy_CybersecurityProtection",
 ]
 
 

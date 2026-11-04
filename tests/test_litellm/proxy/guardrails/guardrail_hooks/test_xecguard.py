@@ -2125,6 +2125,9 @@ class TestXecGuardConfigModel:
             in XECGUARD_DEFAULT_POLICY_OPTIONS
         )
         assert "Default_Policy_ToolUseGuard" in XECGUARD_DEFAULT_POLICY_OPTIONS
+        assert (
+            "Default_Policy_CybersecurityProtection" in XECGUARD_DEFAULT_POLICY_OPTIONS
+        )
 
 
 class TestXecGuardToolUseGuardIsAnOption:
