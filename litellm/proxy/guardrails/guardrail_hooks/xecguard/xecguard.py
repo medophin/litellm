@@ -75,6 +75,8 @@ from litellm.types.utils import (
     StreamingChoices,
 )
 
+from .turn_trimming import HARNESS_TAGS, SYSTEM_REMINDER_TAGS, strip_tags_from_turns
+
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import (
         Logging as LiteLLMLoggingObj,
@@ -524,6 +526,8 @@ class XecGuardGuardrail(CustomGuardrail):
         policy_names: list[str] | None = None,
         custom_policy_names: str | Sequence[str] | None = None,
         custom_policy_min_chars: int | None = None,
+        strip_system_reminders: bool | None = None,
+        strip_harness_tags: bool | None = None,
         apply_to_aliases: str | Sequence[str] | None = None,
         except_aliases: str | Sequence[str] | None = None,
         send_meta: bool | None = None,
@@ -555,6 +559,12 @@ class XecGuardGuardrail(CustomGuardrail):
         self.custom_policy_names = _split_list_param(custom_policy_names)
         self.custom_policy_min_chars = (
             _DEFAULT_CUSTOM_POLICY_MIN_CHARS if custom_policy_min_chars is None else max(0, custom_policy_min_chars)
+        )
+        self.strip_system_reminders = bool(strip_system_reminders)
+        self.strip_harness_tags = bool(strip_harness_tags)
+        self._stripped_tags: Final = (
+            *(SYSTEM_REMINDER_TAGS if self.strip_system_reminders else ()),
+            *(HARNESS_TAGS if self.strip_harness_tags else ()),
         )
         # Guardrail-side key targeting (free, OSS). Normalized to lists.
         self.apply_to_aliases = _split_list_param(apply_to_aliases)
@@ -1669,11 +1679,12 @@ class XecGuardGuardrail(CustomGuardrail):
         request_data: Mapping[str, Any] | None = None,
         suppress_errors: bool = False,
     ) -> dict | None:
+        sent: Final = self._without_reminders(messages)
         payload: Final[dict[str, object]] = {
             "model": self.xecguard_model,
             "scan_type": scan_type,
-            "messages": messages,
-            "policy_names": self._resolve_policy_names(messages),
+            "messages": sent,
+            "policy_names": self._resolve_policy_names(sent),
         }
         meta: Final = self._build_scan_meta(self._key_context(request_data))
         if meta is not None:
@@ -1682,6 +1693,11 @@ class XecGuardGuardrail(CustomGuardrail):
             path=_SCAN_ENDPOINT,
             payload=payload,
             suppress_errors=suppress_errors,
+        )
+
+    def _without_reminders(self, messages: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+        return (
+            strip_tags_from_turns(messages, self._stripped_tags) if self._stripped_tags else [dict(m) for m in messages]
         )
 
     async def _stream_grounding(
@@ -1704,8 +1720,9 @@ class XecGuardGuardrail(CustomGuardrail):
         documents: list[dict],
         suppress_errors: bool = False,
     ) -> dict | None:
-        prompt: Final = self._extract_last_text_by_role(messages, "user")
-        response_text: Final = self._extract_last_text_by_role(messages, "assistant")
+        sent: Final = self._without_reminders(messages)
+        prompt: Final = self._extract_last_text_by_role(sent, "user")
+        response_text: Final = self._extract_last_text_by_role(sent, "assistant")
         if prompt is None or prompt == _NO_REQUEST_TEXT or response_text is None:
             return None
         payload: Final = {

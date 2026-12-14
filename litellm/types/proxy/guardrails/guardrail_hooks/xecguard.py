@@ -73,6 +73,27 @@ class XecGuardConfigModel(GuardrailConfigModel):
             "Set 0 to always send them."
         ),
     )
+    strip_system_reminders: bool | None = Field(
+        default=None,
+        description=(
+            "Remove complete `<system-reminder>...</system-reminder>` blocks from user messages "
+            "before they are sent to XecGuard, which keeps the context agentic coding tools "
+            "inject on every turn out of the scan. Text wrapped in these tags is never "
+            "inspected, so a caller can hide content inside them. Defaults to false."
+        ),
+    )
+    strip_harness_tags: bool | None = Field(
+        default=None,
+        description=(
+            "Remove complete blocks of the other tags Claude Code puts in user messages "
+            "(`command-name`, `command-message`, `command-args`, `local-command-stdout`, "
+            "`local-command-caveat`, `agent-message`, `cross-session-message`, `ide_opened_file`, "
+            "`ide_selection`, `bash-input`, `bash-stdout`, `bash-stderr`, "
+            "`tools-used-before-summary`) before they are sent to XecGuard. Independent of "
+            "`strip_system_reminders`. Text wrapped in these tags is never inspected, so a "
+            "caller can hide content inside them. Defaults to false."
+        ),
+    )
     apply_to_aliases: str | None = Field(
         default=None,
         description=(
