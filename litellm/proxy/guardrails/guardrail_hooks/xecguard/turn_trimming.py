@@ -59,6 +59,4 @@ def _stripped_turn(turn: Mapping[str, object], tags: Sequence[str]) -> Mapping[s
 
 
 def strip_tags_from_turns(turns: Sequence[Mapping[str, object]], tags: Sequence[str]) -> list[dict[str, object]]:
-    stripped: Final = [_stripped_turn(turn, tags) for turn in turns]
-    has_user_text: Final = any(turn.get("role") == _STRIPPED_ROLE and turn.get("content") for turn in stripped)
-    return [dict(turn) for turn in (stripped if has_user_text else turns)]
+    return [dict(_stripped_turn(turn, tags)) for turn in turns]

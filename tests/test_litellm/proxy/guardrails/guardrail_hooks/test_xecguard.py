@@ -6380,13 +6380,13 @@ class TestXecGuardTurnTrimming:
         ]
 
     @pytest.mark.asyncio
-    async def test_conversation_that_is_only_reminders_is_sent_whole(self):
+    async def test_conversation_that_is_only_reminders_is_stripped_too(self):
         guardrail = self._guardrail(strip_system_reminders=True)
         sent = await self._sent(guardrail, [{"role": "user", "content": REMINDER}])
-        assert sent["messages"] == [{"role": "user", "content": REMINDER}]
+        assert sent["messages"] == [{"role": "user", "content": ""}]
 
     @pytest.mark.asyncio
-    async def test_reminders_only_conversation_with_other_turns_is_sent_whole_in_order(self):
+    async def test_reminders_only_conversation_keeps_every_turn_in_order_with_empty_user_content(self):
         guardrail = self._guardrail(strip_system_reminders=True)
         messages = [
             {"role": "system", "content": "rules"},
@@ -6395,7 +6395,12 @@ class TestXecGuardTurnTrimming:
             {"role": "user", "content": REMINDER},
         ]
         sent = await self._sent(guardrail, messages)
-        assert sent["messages"] == messages
+        assert [(m["role"], m["content"]) for m in sent["messages"]] == [
+            ("system", "rules"),
+            ("user", ""),
+            ("assistant", "ok"),
+            ("user", ""),
+        ]
 
     @pytest.mark.asyncio
     async def test_custom_policy_threshold_counts_the_ask_not_the_reminder(self):
