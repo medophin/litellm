@@ -1910,7 +1910,7 @@ class XecGuardGuardrail(CustomGuardrail):
             return self._reply_conversation(turns, reply)
         if not turns and texts:
             return [{"role": "user", "content": texts}]
-        if not turns or turns[-1].get("role") in ("user", "tool"):
+        if not turns or any(turn.get("role") in ("user", "tool") for turn in turns):
             return turns
         return [*turns, {"role": "user", "content": texts}] if texts else []
 

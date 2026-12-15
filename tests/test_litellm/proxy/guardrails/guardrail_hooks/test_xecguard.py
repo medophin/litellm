@@ -4038,12 +4038,57 @@ class TestXecGuardStructuredMessages:
         ]
 
     @pytest.mark.asyncio
-    async def test_a_trailing_assistant_turn_still_gets_the_user_text_appended(self):
+    async def test_a_trailing_assistant_turn_after_a_user_turn_is_sent_as_it_is(self):
         structured = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
+        sent = await _sent_messages(
+            _extension_guardrail(), {}, {"texts": ["q", "a"], "structured_messages": structured}
+        )
+        assert sent == structured
+
+    @pytest.mark.asyncio
+    async def test_a_trailing_system_turn_after_a_user_turn_is_not_copied_into_a_user_turn(self):
+        structured = [
+            {"role": "system", "content": "You are an agent."},
+            {"role": "user", "content": "hello"},
+            {"role": "system", "content": "# Environment\nPlatform: darwin"},
+        ]
+        texts = [turn["content"] for turn in structured]
+        sent = await _sent_messages(_extension_guardrail(), {}, {"texts": texts, "structured_messages": structured})
+        assert sent == structured
+
+    @pytest.mark.asyncio
+    async def test_a_trailing_system_turn_does_not_lengthen_the_last_user_text(self):
+        structured = [
+            {"role": "user", "content": "hello"},
+            {"role": "system", "content": "# Environment\n" + "x" * 3000},
+        ]
+        gr = _extension_guardrail(
+            policy_names=["Default_Policy_GeneralPromptAttackProtection"],
+            custom_policy_names=["Fruit_Detection"],
+            custom_policy_min_chars=500,
+        )
+        resp = _make_response({"decision": "SAFE"})
+        with patch.object(gr.async_handler, "post", return_value=resp) as mock_post:
+            await gr.apply_guardrail(
+                inputs={"texts": ["hello", "# Environment\n" + "x" * 3000], "structured_messages": structured},
+                request_data={},
+                input_type="request",
+            )
+        assert mock_post.call_args.kwargs["json"]["policy_names"] == ["Default_Policy_GeneralPromptAttackProtection"]
+
+    @pytest.mark.asyncio
+    async def test_a_conversation_with_no_user_or_tool_turn_gets_the_texts_as_a_user_turn(self):
+        structured = [{"role": "system", "content": "rules"}, {"role": "assistant", "content": "a"}]
         sent = await _sent_messages(
             _extension_guardrail(), {}, {"texts": ["follow-up"], "structured_messages": structured}
         )
-        assert sent[-1] == {"role": "user", "content": "follow-up"}
+        assert sent == [*structured, {"role": "user", "content": "follow-up"}]
+
+    @pytest.mark.asyncio
+    async def test_a_conversation_with_no_user_or_tool_turn_and_no_texts_sends_no_scan(self):
+        structured = [{"role": "system", "content": "rules"}]
+        sent = await _sent_messages(_extension_guardrail(), {}, {"texts": [], "structured_messages": structured})
+        assert sent is None
 
     @pytest.mark.asyncio
     async def test_the_response_scan_is_unchanged_by_structured_messages(self):
