@@ -6365,7 +6365,7 @@ class TestXecGuardTurnTrimming:
         ]
 
     @pytest.mark.asyncio
-    async def test_reminder_only_user_turn_is_dropped_when_another_user_turn_remains(self):
+    async def test_reminder_only_user_turn_keeps_its_place_with_empty_content(self):
         guardrail = self._guardrail(strip_system_reminders=True)
         messages = [
             {"role": "user", "content": "real ask"},
@@ -6373,13 +6373,29 @@ class TestXecGuardTurnTrimming:
             {"role": "user", "content": REMINDER},
         ]
         sent = await self._sent(guardrail, messages)
-        assert [m["role"] for m in sent["messages"]] == ["user", "assistant"]
+        assert [(m["role"], m["content"]) for m in sent["messages"]] == [
+            ("user", "real ask"),
+            ("assistant", "ok"),
+            ("user", ""),
+        ]
 
     @pytest.mark.asyncio
     async def test_conversation_that_is_only_reminders_is_sent_whole(self):
         guardrail = self._guardrail(strip_system_reminders=True)
         sent = await self._sent(guardrail, [{"role": "user", "content": REMINDER}])
         assert sent["messages"] == [{"role": "user", "content": REMINDER}]
+
+    @pytest.mark.asyncio
+    async def test_reminders_only_conversation_with_other_turns_is_sent_whole_in_order(self):
+        guardrail = self._guardrail(strip_system_reminders=True)
+        messages = [
+            {"role": "system", "content": "rules"},
+            {"role": "user", "content": f"  {REMINDER} \n"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": REMINDER},
+        ]
+        sent = await self._sent(guardrail, messages)
+        assert sent["messages"] == messages
 
     @pytest.mark.asyncio
     async def test_custom_policy_threshold_counts_the_ask_not_the_reminder(self):
@@ -6478,6 +6494,7 @@ class TestXecGuardTurnTrimming:
             ("user", "fix the bug in app.py"),
             ("assistant", "reading the file"),
             ("tool", "def f(): ..."),
+            ("user", ""),
         ]
 
     @pytest.mark.asyncio

@@ -58,14 +58,7 @@ def _stripped_turn(turn: Mapping[str, object], tags: Sequence[str]) -> Mapping[s
     return {**turn, "content": remove_tag_blocks(content, tags)}
 
 
-def _is_emptied_by_stripping(stripped: Mapping[str, object], original: Mapping[str, object]) -> bool:
-    return stripped.get("role") == _STRIPPED_ROLE and not stripped.get("content") and bool(original.get("content"))
-
-
 def strip_tags_from_turns(turns: Sequence[Mapping[str, object]], tags: Sequence[str]) -> list[dict[str, object]]:
     stripped: Final = [_stripped_turn(turn, tags) for turn in turns]
-    kept: Final = [
-        turn for turn, original in zip(stripped, turns, strict=True) if not _is_emptied_by_stripping(turn, original)
-    ]
-    has_user_text: Final = any(turn.get("role") == _STRIPPED_ROLE and turn.get("content") for turn in kept)
-    return [dict(turn) for turn in (kept if has_user_text else turns)]
+    has_user_text: Final = any(turn.get("role") == _STRIPPED_ROLE and turn.get("content") for turn in stripped)
+    return [dict(turn) for turn in (stripped if has_user_text else turns)]
