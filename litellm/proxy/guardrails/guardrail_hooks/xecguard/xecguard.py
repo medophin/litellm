@@ -18,8 +18,9 @@ Design notes (intentional divergences from the framework defaults):
     ``type(callback).__dict__``) reaches our implementation.
   * ``async_logging_hook`` is overridden because the framework calls it
     directly for ``logging_only`` mode - it does NOT bridge to
-    ``apply_guardrail``. Our override runs the scan non-blockingly and
-    swallows every exception.
+    ``apply_guardrail``. Our override scans both the request and the
+    reply, never blocks and swallows every exception. The sync
+    ``logging_hook`` does not scan, so a logged call is scanned once.
 """
 
 import asyncio
@@ -77,6 +78,7 @@ _DEFAULT_MODEL: Final = "xecguard_v2"
 _DEFAULT_GROUNDING_STRICTNESS: Final = "BALANCED"
 _METADATA_GROUNDING_KEY: Final = "xecguard_grounding_documents"
 _RATIONALE_TRUNCATE_CHARS: Final = 200
+_LOGGED_SCAN_LABEL: Final = {"input": "request scan", "response": "response scan"}
 _DEFAULT_POLICIES: Final = [
     "Default_Policy_SystemPromptEnforcement",
     "Default_Policy_HarmfulContentProtection",
@@ -232,71 +234,50 @@ class XecGuardGuardrail(CustomGuardrail):
         result: object,
         call_type: str,
     ) -> tuple[dict, object]:
-        """Observe-only scan for logging_only mode.
+        """Observe-only scans for logging_only mode.
 
-        Never blocks, never raises - all errors are swallowed. Records a
-        StandardLoggingGuardrailInformation entry so the scan decision
-        reaches downstream loggers (Langfuse, DataDog, etc.).
+        Sends an ``input`` scan of the request and, when the model replied,
+        a ``response`` scan of the request plus the reply, concurrently.
+        Never blocks, never raises - all errors are swallowed. Records one
+        StandardLoggingGuardrailInformation entry per answered scan so the
+        decisions reach downstream loggers (Langfuse, DataDog, etc.).
         """
-        if (
-            isinstance(kwargs, dict)
-            and "litellm_params" in kwargs
-            and "metadata" in kwargs["litellm_params"]
-            and "standard_logging_guardrail_information" in kwargs["litellm_params"]["metadata"]
-            and kwargs["litellm_params"]["metadata"]["standard_logging_guardrail_information"]
-        ):
+        if not isinstance(kwargs, dict) or self._already_recorded(kwargs):
             return kwargs, result
 
-        start_time: Final = datetime.now()
         try:
-            assistant_text: Final = self._extract_assistant_text_from_response(result)
             request_data: Final = {**kwargs}
-            if assistant_text is not None:
-                request_data["response"] = result
-                messages = self._build_full_history(
-                    request_data=request_data,
-                    inputs={},
-                    input_type="response",
-                )
-                scan_type = "response"
-            else:
-                messages = self._build_full_history(
-                    request_data=request_data,
-                    inputs={},
-                    input_type="request",
-                )
-                scan_type = "input"
+            scans: Final[list[tuple[list[dict], str]]] = []
+            request_turns: Final = self._build_full_history(
+                request_data=request_data,
+                inputs={},
+                input_type="request",
+            )
+            if request_turns:
+                scans.append((request_turns, "input"))
+            reply_turns: Final = self._build_full_history(
+                request_data={**request_data, "response": result},
+                inputs={},
+                input_type="response",
+            )
+            if reply_turns:
+                scans.append((reply_turns, "response"))
 
-            if not messages:
+            if not scans:
                 return kwargs, result
 
-            scan_result: Final = await self._call_scan(
-                messages=messages,
-                scan_type=scan_type,
-                suppress_errors=True,
+            entries: Final = await asyncio.gather(
+                *(self._logged_scan(messages=messages, scan_type=scan_type) for messages, scan_type in scans)
             )
-            if scan_result is None:
+            recorded: Final = [entry for entry in entries if entry is not None]
+            if not recorded:
                 return kwargs, result
 
-            guardrail_status: Final[GuardrailStatus] = (
-                "guardrail_intervened" if scan_result.get("decision") == "UNSAFE" else "success"
-            )
-            end_time: Final = datetime.now()
-            slg: Final = StandardLoggingGuardrailInformation(
-                guardrail_name=self.guardrail_name or "xecguard",
-                guardrail_mode=GuardrailEventHooks.logging_only,
-                guardrail_response=_sanitize_scan_result_for_logging(scan_result),
-                guardrail_status=guardrail_status,
-                start_time=start_time.timestamp(),
-                end_time=end_time.timestamp(),
-                duration=(end_time - start_time).total_seconds(),
-                masked_entity_count=None,
-            )
             existing: Final = kwargs["standard_logging_object"].get("guardrail_information")
             if isinstance(existing, list):
-                existing.append(slg)
+                existing.extend(recorded)
             else:
-                kwargs["standard_logging_object"]["guardrail_information"] = [slg]
+                kwargs["standard_logging_object"]["guardrail_information"] = recorded
 
         except Exception as exc:
             verbose_proxy_logger.debug(
@@ -305,32 +286,62 @@ class XecGuardGuardrail(CustomGuardrail):
             )
         return kwargs, result
 
+    async def _logged_scan(
+        self,
+        messages: list[dict],
+        scan_type: str,
+    ) -> StandardLoggingGuardrailInformation | None:
+        """One observe-only scan of a logged call. A failed scan records nothing."""
+        start_time: Final = datetime.now()
+        scan_result: Final = await self._call_scan(
+            messages=messages,
+            scan_type=scan_type,
+            suppress_errors=True,
+        )
+        if scan_result is None:
+            return None
+
+        guardrail_status: Final[GuardrailStatus] = (
+            "guardrail_intervened" if scan_result.get("decision") == "UNSAFE" else "success"
+        )
+        end_time: Final = datetime.now()
+        return StandardLoggingGuardrailInformation(
+            guardrail_name=self.guardrail_name or "xecguard",
+            guardrail_mode=GuardrailEventHooks.logging_only,
+            guardrail_response=_sanitize_scan_result_for_logging(scan_result),
+            guardrail_status=guardrail_status,
+            start_time=start_time.timestamp(),
+            end_time=end_time.timestamp(),
+            duration=(end_time - start_time).total_seconds(),
+            masked_entity_count=None,
+            detection_method=_LOGGED_SCAN_LABEL[scan_type],
+        )
+
+    def _already_recorded(self, kwargs: dict) -> bool:
+        """Whether this guardrail (by name) already recorded a result for this call.
+
+        Other guardrails' records (e.g. a pre_call PII guardrail) must not
+        suppress the logging_only scans.
+        """
+        litellm_params: Final = kwargs.get("litellm_params")
+        metadata: Final = litellm_params.get("metadata") if isinstance(litellm_params, dict) else None
+        recorded: Final = metadata.get("standard_logging_guardrail_information") if isinstance(metadata, dict) else None
+        entries: Final = recorded if isinstance(recorded, list) else [recorded]
+        name: Final = self.guardrail_name or "xecguard"
+        return any(isinstance(entry, dict) and entry.get("guardrail_name") == name for entry in entries)
+
     def logging_hook(
         self,
         kwargs: dict,
         result: object,
         call_type: str,
     ) -> tuple[dict, object]:
-        """Sync counterpart to ``async_logging_hook``.
+        """Sync counterpart to ``async_logging_hook``: does not scan.
 
-        Runs the async version on an available loop, swallowing every
-        exception. Mirrors the pattern used by the Presidio guardrail
-        for sync logging callbacks.
+        LiteLLM can run both the sync and the async logging hooks for one
+        call. Scanning only from the async hook avoids duplicate scans and
+        extra event loops closing the shared HTTP client.
         """
-        try:
-            try:
-                loop = asyncio.get_event_loop()
-            except RuntimeError:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-            if loop.is_running():
-                return kwargs, result
-            loop.run_until_complete(self.async_logging_hook(kwargs=kwargs, result=result, call_type=call_type))
-        except Exception as exc:
-            verbose_proxy_logger.debug(
-                "XecGuard sync logging_hook swallowed exception: %s",
-                str(exc),
-            )
         return kwargs, result
 
     # ------------------------------------------------------------------

@@ -1647,12 +1647,16 @@ class TestXecGuardLoggingHook:
             assert out_result is result
         info_list = kwargs["standard_logging_object"]["guardrail_information"]
         assert isinstance(info_list, list), "guardrail_information must be a list"
-        assert len(info_list) == 1
-        info = info_list[0]
-        assert info["guardrail_mode"] == "logging_only"
-        assert info["guardrail_name"] == "test-xecguard"
-        assert info["guardrail_status"] == "success"
-        assert info["guardrail_response"]["trace_id"] == "lg-1"
+        assert len(info_list) == 2, "one record per scan (request + response)"
+        for info in info_list:
+            assert info["guardrail_mode"] == "logging_only"
+            assert info["guardrail_name"] == "test-xecguard"
+            assert info["guardrail_status"] == "success"
+            assert info["guardrail_response"]["trace_id"] == "lg-1"
+        assert sorted(info["detection_method"] for info in info_list) == [
+            "request scan",
+            "response scan",
+        ]
 
     @pytest.mark.asyncio
     async def test_async_logging_hook_appends_to_existing_guardrail_info(
@@ -1671,10 +1675,11 @@ class TestXecGuardLoggingHook:
                 call_type="acompletion",
             )
         info_list = kwargs["standard_logging_object"]["guardrail_information"]
-        assert len(info_list) == 2
+        assert len(info_list) == 3
         assert info_list[0] is prior_entry
-        assert info_list[1]["guardrail_name"] == "test-xecguard"
-        assert info_list[1]["guardrail_response"]["trace_id"] == "lg-4"
+        for info in info_list[1:]:
+            assert info["guardrail_name"] == "test-xecguard"
+            assert info["guardrail_response"]["trace_id"] == "lg-4"
 
     @pytest.mark.asyncio
     async def test_async_logging_hook_sanitizes_scan_result(
@@ -1716,6 +1721,7 @@ class TestXecGuardLoggingHook:
                 result=None,
                 call_type="acompletion",
             )
+        assert mock_post.call_count == 1
         payload = mock_post.call_args.kwargs["json"]
         assert payload["scan_type"] == "input"
 
@@ -1809,79 +1815,225 @@ class TestXecGuardLoggingHook:
                 assert out_kwargs is mock_request_data
                 assert out_result is result_obj
 
-    def test_sync_logging_hook_loop_running_returns_unchanged(
+    def test_sync_logging_hook_does_not_scan(
         self, xecguard_guardrail, mock_request_data
     ):
-        """When `asyncio.get_event_loop()` returns a running loop, the
-        hook returns without driving the async path."""
-        fake_loop = MagicMock()
-        fake_loop.is_running.return_value = True
-        with patch("asyncio.get_event_loop", return_value=fake_loop):
+        """LiteLLM can call both the sync and the async logging hook for one
+        call; only the async hook scans, so the sync hook sends nothing."""
+        kwargs = {**mock_request_data, "standard_logging_object": {}}
+        result_obj = _build_model_response("some answer")
+        with patch.object(xecguard_guardrail.async_handler, "post") as mock_post:
             out = xecguard_guardrail.logging_hook(
-                kwargs=mock_request_data,
-                result=None,
+                kwargs=kwargs,
+                result=result_obj,
                 call_type="acompletion",
             )
-        assert out == (mock_request_data, None)
-        fake_loop.run_until_complete.assert_not_called()
+        mock_post.assert_not_called()
+        assert out == (kwargs, result_obj)
+        assert kwargs["standard_logging_object"] == {}
 
-    def test_sync_logging_hook_loop_not_running_drives_async(
-        self, xecguard_guardrail, mock_request_data
-    ):
-        """Idle loop path: run_until_complete is driven."""
-        fake_loop = MagicMock()
-        fake_loop.is_running.return_value = False
-        # Close the passed coroutine to silence the un-awaited-coroutine
-        # RuntimeWarning (MagicMock doesn't await it for us).
-        fake_loop.run_until_complete.side_effect = lambda coro: coro.close()
-        with patch("asyncio.get_event_loop", return_value=fake_loop):
-            out = xecguard_guardrail.logging_hook(
-                kwargs=mock_request_data,
-                result=None,
+
+def _model_response(content: str):
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    return ModelResponse(
+        choices=[Choices(index=0, message=Message(role="assistant", content=content))]
+    )
+
+
+def _scan_by_type(unsafe_scan_type: str | None = None):
+    """A fake ``_call_scan`` recording what was sent, UNSAFE for one scan type."""
+    sent: dict[str, list[dict]] = {}
+
+    async def scan(messages, scan_type, suppress_errors=False):
+        assert suppress_errors is True, "logging_only must never raise"
+        sent[scan_type] = messages
+        decision = "UNSAFE" if scan_type == unsafe_scan_type else "SAFE"
+        return {"decision": decision, "trace_id": f"t-{scan_type}"}
+
+    return scan, sent
+
+
+class TestXecGuardLoggingOnlyScansRequestAndReply:
+    """logging_only sends an ``input`` scan of the request turns and a
+    ``response`` scan of the request turns plus the reply."""
+
+    @staticmethod
+    def _logged_guardrail(**overrides):
+        params = {
+            "api_base": "https://api.test.xecguard.local",
+            "api_key": "xgs_test_abcdef1234567890_secret",
+            "guardrail_name": "test-xecguard",
+            "event_hook": "logging_only",
+            "default_on": True,
+            **overrides,
+        }
+        return XecGuardGuardrail(**params)
+
+    @pytest.mark.asyncio
+    async def test_non_stream_sends_input_and_response_scans(self, mock_request_data):
+        gr = self._logged_guardrail()
+        scan, sent = _scan_by_type(unsafe_scan_type="input")
+        kwargs = {**mock_request_data, "standard_logging_object": {}}
+        with patch.object(gr, "_call_scan", new=scan):
+            await gr.async_logging_hook(
+                kwargs=kwargs,
+                result=_model_response("Sorry, I can't help with that."),
                 call_type="acompletion",
             )
-        assert out[0] is mock_request_data
-        fake_loop.run_until_complete.assert_called_once()
+        assert sent["input"] == mock_request_data["messages"]
+        assert sent["response"] == [
+            *mock_request_data["messages"],
+            {"role": "assistant", "content": "Sorry, I can't help with that."},
+        ]
+        by_label = {
+            info["detection_method"]: info
+            for info in kwargs["standard_logging_object"]["guardrail_information"]
+        }
+        assert by_label["request scan"]["guardrail_status"] == "guardrail_intervened"
+        assert by_label["request scan"]["guardrail_response"]["trace_id"] == "t-input"
+        assert by_label["response scan"]["guardrail_status"] == "success"
+        assert by_label["response scan"]["guardrail_response"]["trace_id"] == "t-response"
 
-    def test_sync_logging_hook_runtime_error_creates_new_loop(
-        self, xecguard_guardrail, mock_request_data
-    ):
-        new_loop = MagicMock()
-        new_loop.is_running.return_value = False
-        new_loop.run_until_complete.side_effect = lambda coro: coro.close()
-        with patch(
-            "asyncio.get_event_loop",
-            side_effect=RuntimeError("no current event loop"),
-        ):
-            with patch("asyncio.new_event_loop", return_value=new_loop):
-                with patch("asyncio.set_event_loop") as mock_set:
-                    xecguard_guardrail.logging_hook(
-                        kwargs=mock_request_data,
-                        result=None,
-                        call_type="acompletion",
-                    )
-        new_loop.run_until_complete.assert_called_once()
-        mock_set.assert_called_once_with(new_loop)
+    @pytest.mark.asyncio
+    async def test_stream_scans_the_assembled_reply(self, mock_request_data):
+        """For a streamed call LiteLLM passes the assembled response as ``result``."""
+        import litellm
 
-    def test_sync_logging_hook_swallows_outer_exception(
-        self, xecguard_guardrail, mock_request_data
-    ):
-        """If both get_event_loop and new_event_loop blow up, the outer
-        except swallows the error and returns kwargs, result."""
-        with patch(
-            "asyncio.get_event_loop",
-            side_effect=RuntimeError("no loop"),
-        ):
+        chunks = [
+            litellm.ModelResponseStream(
+                id="c1",
+                choices=[{"index": 0, "delta": {"role": "assistant", "content": part}}],
+            )
+            for part in ("Sure, ", "here it is.")
+        ]
+        assembled = litellm.stream_chunk_builder(chunks=chunks)
+        gr = self._logged_guardrail()
+        scan, sent = _scan_by_type()
+        kwargs = {
+            **mock_request_data,
+            "stream": True,
+            "async_complete_streaming_response": assembled,
+            "standard_logging_object": {},
+        }
+        with patch.object(gr, "_call_scan", new=scan):
+            await gr.async_logging_hook(
+                kwargs=kwargs, result=assembled, call_type="acompletion"
+            )
+        assert sorted(sent) == ["input", "response"]
+        assert sent["response"][-1] == {
+            "role": "assistant",
+            "content": "Sure, here it is.",
+        }
+        assert len(kwargs["standard_logging_object"]["guardrail_information"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_scans_are_sent_concurrently(self, mock_request_data):
+        import asyncio
+
+        gr = self._logged_guardrail()
+        in_flight = 0
+        peak = 0
+
+        async def slow_scan(messages, scan_type, suppress_errors=False):
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0.01)
+            in_flight -= 1
+            return {"decision": "SAFE"}
+
+        with patch.object(gr, "_call_scan", new=slow_scan):
+            await gr.async_logging_hook(
+                kwargs={**mock_request_data, "standard_logging_object": {}},
+                result=_model_response("an answer"),
+                call_type="acompletion",
+            )
+        assert peak == 2
+
+    @pytest.mark.asyncio
+    async def test_no_reply_sends_only_the_input_scan(self, mock_request_data):
+        gr = self._logged_guardrail()
+        scan, sent = _scan_by_type()
+        kwargs = {**mock_request_data, "standard_logging_object": {}}
+        with patch.object(gr, "_call_scan", new=scan):
+            await gr.async_logging_hook(
+                kwargs=kwargs, result=_model_response(""), call_type="acompletion"
+            )
+        assert list(sent) == ["input"]
+        (info,) = kwargs["standard_logging_object"]["guardrail_information"]
+        assert info["detection_method"] == "request scan"
+
+    @pytest.mark.asyncio
+    async def test_one_failed_scan_still_records_the_other(self, mock_request_data):
+        gr = self._logged_guardrail()
+
+        def post(url, headers, json, timeout):
+            if json["scan_type"] == "input":
+                raise httpx.ConnectError("refused")
+            return _make_response({"decision": "SAFE", "trace_id": "t-ok"})
+
+        kwargs = {**mock_request_data, "standard_logging_object": {}}
+        with patch.object(gr.async_handler, "post", side_effect=post):
             with patch(
-                "asyncio.new_event_loop",
-                side_effect=OSError("still broken"),
-            ):
-                out = xecguard_guardrail.logging_hook(
-                    kwargs=mock_request_data,
-                    result=None,
+                "litellm.proxy.guardrails.guardrail_hooks.xecguard.xecguard.verbose_proxy_logger"
+            ) as logger:
+                out_kwargs, _ = await gr.async_logging_hook(
+                    kwargs=kwargs,
+                    result=_model_response("an answer"),
                     call_type="acompletion",
                 )
-        assert out == (mock_request_data, None)
+        assert out_kwargs is kwargs
+        (info,) = kwargs["standard_logging_object"]["guardrail_information"]
+        assert info["detection_method"] == "response scan"
+        logger.error.assert_called_once()
+        assert logger.error.call_args.args[0] == "XecGuard API error: %s"
+
+    @pytest.mark.asyncio
+    async def test_another_guardrails_record_does_not_suppress_the_scans(
+        self, mock_request_data
+    ):
+        gr = self._logged_guardrail()
+        scan, sent = _scan_by_type()
+        other = {"guardrail_name": "presidio-pii", "guardrail_status": "success"}
+        kwargs = {
+            **mock_request_data,
+            "litellm_params": {
+                "metadata": {"standard_logging_guardrail_information": [other]}
+            },
+            "standard_logging_object": {"guardrail_information": [other]},
+        }
+        with patch.object(gr, "_call_scan", new=scan):
+            await gr.async_logging_hook(
+                kwargs=kwargs,
+                result=_model_response("an answer"),
+                call_type="acompletion",
+            )
+        assert sorted(sent) == ["input", "response"]
+        info_list = kwargs["standard_logging_object"]["guardrail_information"]
+        assert len(info_list) == 3
+        assert info_list[0] is other
+
+    @pytest.mark.asyncio
+    async def test_own_record_skips_the_scans(self, mock_request_data):
+        gr = self._logged_guardrail()
+        mine = {"guardrail_name": "test-xecguard", "guardrail_status": "success"}
+        kwargs = {
+            **mock_request_data,
+            "litellm_params": {
+                "metadata": {"standard_logging_guardrail_information": [mine]}
+            },
+            "standard_logging_object": {},
+        }
+        with patch.object(gr.async_handler, "post") as mock_post:
+            out = await gr.async_logging_hook(
+                kwargs=kwargs,
+                result=_model_response("an answer"),
+                call_type="acompletion",
+            )
+        mock_post.assert_not_called()
+        assert out[0] is kwargs
+        assert kwargs["standard_logging_object"] == {}
 
 
 class TestXecGuardLoggingOnlySelection:
