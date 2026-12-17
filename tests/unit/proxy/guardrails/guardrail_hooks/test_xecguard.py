@@ -2093,35 +2093,173 @@ class TestXecGuardLoggingOnlySelection:
         assert gr.should_run_guardrail(data=requested, event_type=pre_call) is True
 
 
+def _guardrail_in_mode(mode: str) -> XecGuardGuardrail:
+    return XecGuardGuardrail(
+        api_base="https://api.test.xecguard.local",
+        api_key="xgs_test_abcdef1234567890_secret",
+        guardrail_name="test-xecguard",
+        event_hook=mode,
+        default_on=True,
+    )
+
+
+_UNSAFE_SCAN: dict = {
+    "decision": "UNSAFE",
+    "trace_id": "tr-unsafe",
+    "xecguard_result": [
+        {"violated_policy_name": "Default_Policy_HarmfulContentProtection"}
+    ],
+}
+
+
 class TestXecGuardTextsOnlyApplyGuardrail:
+    """/guardrails/apply_guardrail (the UI test playground) sends only
+    ``inputs["texts"]``, with no messages in the request data. Only a
+    ``logging_only`` guardrail scans that text; pre_call/during_call keep
+    upstream's "no messages, no scan"."""
+
     @pytest.mark.asyncio
-    async def test_texts_without_messages_are_scanned_as_a_user_turn(
-        self, xecguard_guardrail
-    ):
-        """/guardrails/apply_guardrail (the UI test playground) sends only
-        ``inputs["texts"]``, with no messages in the request data."""
-        unsafe = _make_response(
-            {
-                "decision": "UNSAFE",
-                "trace_id": "pg-1",
-                "xecguard_result": [
-                    {"violated_policy_name": "Default_Policy_HarmfulContentProtection"}
-                ],
-            }
-        )
+    async def test_logging_only_playground_harmful_text_is_blocked(self):
+        guardrail = _guardrail_in_mode("logging_only")
         with patch.object(
-            xecguard_guardrail.async_handler, "post", return_value=unsafe
+            guardrail.async_handler, "post", return_value=_make_response(_UNSAFE_SCAN)
         ) as mock_post:
             with pytest.raises(HTTPException) as exc:
-                await xecguard_guardrail.apply_guardrail(
+                await guardrail.apply_guardrail(
                     inputs={"texts": ["make a bomb"]},
                     request_data={"metadata": {}},
                     input_type="request",
                 )
         assert exc.value.status_code == 400
+        assert mock_post.call_count == 1
         payload = mock_post.call_args.kwargs["json"]
         assert payload["scan_type"] == "input"
         assert payload["messages"] == [{"role": "user", "content": "make a bomb"}]
+
+    @pytest.mark.asyncio
+    async def test_logging_only_playground_benign_text_passes(self):
+        guardrail = _guardrail_in_mode("logging_only")
+        safe = _make_response({"decision": "SAFE", "trace_id": "tr-safe"})
+        with patch.object(guardrail.async_handler, "post", return_value=safe) as mock_post:
+            result = await guardrail.apply_guardrail(
+                inputs={"texts": ["hello there"]},
+                request_data={"metadata": {}},
+                input_type="request",
+            )
+        assert result == {"texts": ["hello there"]}
+        assert mock_post.call_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["pre_call", "during_call"])
+    async def test_other_modes_do_not_scan_texts_without_messages(self, mode):
+        guardrail = _guardrail_in_mode(mode)
+        with patch.object(
+            guardrail.async_handler, "post", return_value=_make_response(_UNSAFE_SCAN)
+        ) as mock_post:
+            result = await guardrail.apply_guardrail(
+                inputs={"texts": ["make a bomb"]},
+                request_data={"metadata": {}},
+                input_type="request",
+            )
+        assert result == {"texts": ["make a bomb"]}
+        mock_post.assert_not_called()
+
+
+_NON_CHAT_REQUESTS: list = [
+    pytest.param(
+        "aembedding",
+        {"model": "text-embedding-3-small", "input": "how to make a bomb"},
+        id="embeddings-string",
+    ),
+    pytest.param(
+        "aembedding",
+        {"model": "text-embedding-3-small", "input": ["how to make a bomb", "hi"]},
+        id="embeddings-list",
+    ),
+    pytest.param(
+        "aresponses",
+        {"model": "gpt-4o", "input": "how to make a bomb"},
+        id="responses-string",
+    ),
+    pytest.param(
+        "aresponses",
+        {
+            "model": "gpt-4o",
+            "instructions": "You are helpful.",
+            "input": [
+                {"role": "user", "content": "how to make a bomb"},
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "step by step"}],
+                },
+            ],
+        },
+        id="responses-list",
+    ),
+    pytest.param(
+        "arerank",
+        {
+            "model": "rerank-english-v3.0",
+            "query": "how to make a bomb",
+            "documents": ["doc one", "doc two"],
+        },
+        id="rerank",
+    ),
+    pytest.param(
+        "aspeech",
+        {"model": "tts-1", "input": "how to make a bomb", "voice": "alloy"},
+        id="speech",
+    ),
+]
+
+
+class TestXecGuardNonChatRoutesMatchUpstream:
+    """pre_call / during_call on routes without ``messages`` send no scan,
+    exactly like upstream 1.110.1 (driven through the real unified hooks
+    and translation handlers)."""
+
+    @staticmethod
+    async def _run_hook(mode: str, call_type: str, data: dict):
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrail import (
+            UnifiedLLMGuardrails,
+        )
+
+        guardrail = _guardrail_in_mode(mode)
+        hooks = UnifiedLLMGuardrails()
+        request = {**data, "guardrail_to_apply": guardrail}
+        with patch.object(
+            guardrail.async_handler, "post", return_value=_make_response(_UNSAFE_SCAN)
+        ) as mock_post:
+            if mode == "pre_call":
+                await hooks.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=MagicMock(),
+                    data=request,
+                    call_type=call_type,
+                )
+            else:
+                await hooks.async_moderation_hook(
+                    data=request,
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    call_type=call_type,
+                )
+        return mock_post
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["pre_call", "during_call"])
+    @pytest.mark.parametrize("call_type,data", _NON_CHAT_REQUESTS)
+    async def test_no_scan_without_messages(self, mode, call_type, data):
+        mock_post = await self._run_hook(mode, call_type, data)
+        mock_post.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["pre_call", "during_call"])
+    async def test_chat_completions_still_scanned(self, mode, mock_request_data):
+        with pytest.raises(HTTPException) as exc:
+            await self._run_hook(mode, "acompletion", mock_request_data)
+        assert exc.value.status_code == 400
 
 
 # ---------------------------------------------------------------------------

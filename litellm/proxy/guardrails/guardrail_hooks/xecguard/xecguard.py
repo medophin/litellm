@@ -437,14 +437,21 @@ class XecGuardGuardrail(CustomGuardrail):
         Always reads from ``request_data['messages']`` so the framework's
         optional ``skip_system_message_in_guardrail`` filter cannot strip
         system prompts. Synthesises a trailing user/assistant message when
-        the request data is incomplete; a request with no messages (e.g. the
-        /guardrails/apply_guardrail test playground) is scanned as a single
-        user turn built from ``inputs["texts"]``.
+        the request data is incomplete.
+
+        A request with no messages is not scanned, except by a
+        ``logging_only`` guardrail: its ``apply_guardrail`` is reached only
+        from the /guardrails/apply_guardrail test playground, which sends
+        just ``inputs["texts"]``; that text is scanned as a single user turn.
+        Non-chat routes (embeddings, responses, rerank, ...) in pre_call or
+        during_call therefore stay unscanned, as before.
         """
         raw_messages: Final = request_data.get("messages") or []
         messages: Final[list[dict]] = [self._normalize_message(m) for m in raw_messages if isinstance(m, dict)]
 
         if input_type == "request":
+            if not messages and self.event_hook != GuardrailEventHooks.logging_only:
+                return []
             if not messages or messages[-1].get("role") != "user":
                 synthesized: Final = self._synthesize_user_from_inputs(inputs)
                 if synthesized is None:
