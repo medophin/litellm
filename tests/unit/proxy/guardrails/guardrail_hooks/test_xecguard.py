@@ -17,7 +17,7 @@ from litellm.proxy.guardrails.guardrail_hooks.xecguard.xecguard import (
     XecGuardGuardrail,
     XecGuardMissingCredentials,
 )
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.guardrails import GuardrailEventHooks, Mode
 from litellm.types.proxy.guardrails.guardrail_hooks.xecguard import (
     XecGuardConfigModel,
 )
@@ -2163,6 +2163,100 @@ class TestXecGuardTextsOnlyApplyGuardrail:
             )
         assert result == {"texts": ["make a bomb"]}
         mock_post.assert_not_called()
+
+
+class TestXecGuardLoggingOnlyModeShapes:
+    """The Playground fallback is on only when every configured hook is
+    logging_only. The 1.110.1 UI stores the mode as a list."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode",
+        [
+            "logging_only",
+            GuardrailEventHooks.logging_only,
+            ["logging_only"],
+            [GuardrailEventHooks.logging_only],
+        ],
+        ids=["str", "enum", "list-str", "list-enum"],
+    )
+    async def test_logging_only_mode_scans_playground_text(self, mode):
+        guardrail = _guardrail_in_mode(mode)
+        with patch.object(
+            guardrail.async_handler, "post", return_value=_make_response(_UNSAFE_SCAN)
+        ) as mock_post:
+            with pytest.raises(HTTPException) as exc:
+                await guardrail.apply_guardrail(
+                    inputs={"texts": ["make a bomb"]},
+                    request_data={"metadata": {}},
+                    input_type="request",
+                )
+        assert exc.value.status_code == 400
+        assert mock_post.call_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode",
+        [
+            ["pre_call", "logging_only"],
+            "pre_call",
+            ["during_call"],
+            None,
+            Mode(tags={"team-a": "logging_only"}, default="logging_only"),
+        ],
+        ids=["mixed-list", "pre_call", "list-during_call", "none", "tag-mode"],
+    )
+    async def test_other_mode_shapes_do_not_scan_playground_text(self, mode):
+        guardrail = _guardrail_in_mode(mode)
+        with patch.object(
+            guardrail.async_handler, "post", return_value=_make_response(_UNSAFE_SCAN)
+        ) as mock_post:
+            result = await guardrail.apply_guardrail(
+                inputs={"texts": ["make a bomb"]},
+                request_data={"metadata": {}},
+                input_type="request",
+            )
+        assert result == {"texts": ["make a bomb"]}
+        mock_post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_ui_created_guardrail_via_initializer_scans_playground_text(self):
+        """A guardrail created in the UI reaches the plugin through
+        initialize_guardrail with mode=["logging_only"]."""
+        import litellm
+        from litellm.proxy.guardrails.guardrail_hooks.xecguard import (
+            initialize_guardrail,
+        )
+        from litellm.types.guardrails import LitellmParams
+
+        params = LitellmParams(
+            guardrail="xecguard",
+            mode=["logging_only"],
+            api_key="xgs_init",
+            api_base="https://api.test.xecguard.local",
+            default_on=True,
+        )
+        guardrail = initialize_guardrail(
+            litellm_params=params, guardrail={"guardrail_name": "xg-ui"}
+        )
+        try:
+            assert guardrail.event_hook == ["logging_only"]
+            with patch.object(
+                guardrail.async_handler,
+                "post",
+                return_value=_make_response(_UNSAFE_SCAN),
+            ) as mock_post:
+                with pytest.raises(HTTPException) as exc:
+                    await guardrail.apply_guardrail(
+                        inputs={"texts": ["make a bomb"]},
+                        request_data={"metadata": {}},
+                        input_type="request",
+                    )
+            assert exc.value.status_code == 400
+            assert mock_post.call_count == 1
+        finally:
+            if guardrail in litellm.callbacks:
+                litellm.callbacks.remove(guardrail)
 
 
 _NON_CHAT_REQUESTS: list = [

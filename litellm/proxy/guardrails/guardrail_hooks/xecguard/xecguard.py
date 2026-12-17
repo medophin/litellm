@@ -441,16 +441,17 @@ class XecGuardGuardrail(CustomGuardrail):
 
         A request with no messages is not scanned, except by a
         ``logging_only`` guardrail: its ``apply_guardrail`` is reached only
-        from the /guardrails/apply_guardrail test playground, which sends
-        just ``inputs["texts"]``; that text is scanned as a single user turn.
-        Non-chat routes (embeddings, responses, rerank, ...) in pre_call or
-        during_call therefore stay unscanned, as before.
+        from the UI test tools (the /guardrails/apply_guardrail test
+        playground and the /utils/test_policies_and_guardrails compliance
+        test), which send just ``inputs["texts"]``; that text is scanned as a
+        single user turn. Non-chat routes (embeddings, responses, rerank, ...)
+        in pre_call or during_call therefore stay unscanned, as before.
         """
         raw_messages: Final = request_data.get("messages") or []
         messages: Final[list[dict]] = [self._normalize_message(m) for m in raw_messages if isinstance(m, dict)]
 
         if input_type == "request":
-            if not messages and self.event_hook != GuardrailEventHooks.logging_only:
+            if not messages and not self._is_logging_only_guardrail():
                 return []
             if not messages or messages[-1].get("role") != "user":
                 synthesized: Final = self._synthesize_user_from_inputs(inputs)
@@ -465,6 +466,17 @@ class XecGuardGuardrail(CustomGuardrail):
             return []
         messages.append({"role": "assistant", "content": assistant_text})
         return messages
+
+    def _is_logging_only_guardrail(self) -> bool:
+        """Whether every configured hook is ``logging_only``.
+
+        The UI stores the mode as a list (e.g. ``["logging_only"]``), config
+        files usually as a string. A mixed list such as
+        ``["pre_call", "logging_only"]``, a tag-based ``Mode`` or no mode at all
+        does not count.
+        """
+        hooks: Final = self.event_hook if isinstance(self.event_hook, list) else [self.event_hook]
+        return bool(hooks) and all(hook == GuardrailEventHooks.logging_only for hook in hooks)
 
     @staticmethod
     def _normalize_message(message: dict) -> dict:
