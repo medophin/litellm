@@ -159,6 +159,23 @@ class XecGuardGuardrail(CustomGuardrail):
             GuardrailEventHooks.logging_only,
         ]
 
+    def should_run_guardrail(self, data, event_type: GuardrailEventHooks) -> bool:
+        """Select ``logging_only`` the way the other modes are selected.
+
+        LiteLLM exempts ``logging_only`` from the requested-guardrails check,
+        so a guardrail that is not ``default_on`` would scan every request.
+        Run it only when it is ``default_on`` or the request names it.
+        """
+        if not super().should_run_guardrail(data, event_type):
+            return False
+        if event_type != GuardrailEventHooks.logging_only or self.default_on is True:
+            return True
+        nested: Final = data.get("litellm_params") if isinstance(data, dict) else None
+        sources: Final = (data, nested) if isinstance(nested, dict) else (data,)
+        return any(
+            self._guardrail_is_in_requested_guardrails(self.get_guardrail_from_metadata(source)) for source in sources
+        )
+
     @log_guardrail_information
     async def apply_guardrail(
         self,

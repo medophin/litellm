@@ -17,6 +17,7 @@ from litellm.proxy.guardrails.guardrail_hooks.xecguard.xecguard import (
     XecGuardGuardrail,
     XecGuardMissingCredentials,
 )
+from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.guardrails.guardrail_hooks.xecguard import (
     XecGuardConfigModel,
 )
@@ -1881,6 +1882,63 @@ class TestXecGuardLoggingHook:
                     call_type="acompletion",
                 )
         assert out == (mock_request_data, None)
+
+
+class TestXecGuardLoggingOnlySelection:
+    """logging_only is selected like the other modes: run when default_on or
+    when the request names the guardrail."""
+
+    @staticmethod
+    def _should_run(default_on, metadata=None, event_hook="logging_only"):
+        gr = XecGuardGuardrail(
+            api_key="xgs_test",
+            guardrail_name="test-xecguard",
+            event_hook=event_hook,
+            default_on=default_on,
+        )
+        # Shape of the logging object's model_call_details.
+        data = {"model": "m", "litellm_params": {"metadata": metadata or {}}}
+        event_type = GuardrailEventHooks(event_hook)
+        return gr.should_run_guardrail(data=data, event_type=event_type)
+
+    def test_default_on_runs_without_being_named(self):
+        assert self._should_run(default_on=True) is True
+
+    def test_not_default_on_and_not_requested_does_not_run(self):
+        assert self._should_run(default_on=False) is False
+
+    def test_not_default_on_but_requested_runs(self):
+        metadata = {"guardrails": ["test-xecguard"]}
+        assert self._should_run(default_on=False, metadata=metadata) is True
+
+    def test_requested_at_the_top_level_metadata_runs(self):
+        gr = XecGuardGuardrail(
+            api_key="xgs_test",
+            guardrail_name="test-xecguard",
+            event_hook="logging_only",
+            default_on=False,
+        )
+        data = {"model": "m", "metadata": {"guardrails": ["test-xecguard"]}}
+        assert (
+            gr.should_run_guardrail(data=data, event_type=GuardrailEventHooks.logging_only)
+            is True
+        )
+
+    def test_naming_another_guardrail_does_not_select_this_one(self):
+        metadata = {"guardrails": ["something-else"]}
+        assert self._should_run(default_on=False, metadata=metadata) is False
+
+    def test_other_modes_are_unchanged(self):
+        gr = XecGuardGuardrail(
+            api_key="xgs_test",
+            guardrail_name="test-xecguard",
+            event_hook="pre_call",
+            default_on=False,
+        )
+        pre_call = GuardrailEventHooks.pre_call
+        assert gr.should_run_guardrail(data={"metadata": {}}, event_type=pre_call) is False
+        requested = {"metadata": {"guardrails": ["test-xecguard"]}}
+        assert gr.should_run_guardrail(data=requested, event_type=pre_call) is True
 
 
 class TestXecGuardTextsOnlyApplyGuardrail:
