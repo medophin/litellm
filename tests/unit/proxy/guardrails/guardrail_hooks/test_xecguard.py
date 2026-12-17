@@ -1883,6 +1883,37 @@ class TestXecGuardLoggingHook:
         assert out == (mock_request_data, None)
 
 
+class TestXecGuardTextsOnlyApplyGuardrail:
+    @pytest.mark.asyncio
+    async def test_texts_without_messages_are_scanned_as_a_user_turn(
+        self, xecguard_guardrail
+    ):
+        """/guardrails/apply_guardrail (the UI test playground) sends only
+        ``inputs["texts"]``, with no messages in the request data."""
+        unsafe = _make_response(
+            {
+                "decision": "UNSAFE",
+                "trace_id": "pg-1",
+                "xecguard_result": [
+                    {"violated_policy_name": "Default_Policy_HarmfulContentProtection"}
+                ],
+            }
+        )
+        with patch.object(
+            xecguard_guardrail.async_handler, "post", return_value=unsafe
+        ) as mock_post:
+            with pytest.raises(HTTPException) as exc:
+                await xecguard_guardrail.apply_guardrail(
+                    inputs={"texts": ["make a bomb"]},
+                    request_data={"metadata": {}},
+                    input_type="request",
+                )
+        assert exc.value.status_code == 400
+        payload = mock_post.call_args.kwargs["json"]
+        assert payload["scan_type"] == "input"
+        assert payload["messages"] == [{"role": "user", "content": "make a bomb"}]
+
+
 # ---------------------------------------------------------------------------
 # Config model + registry
 # ---------------------------------------------------------------------------
